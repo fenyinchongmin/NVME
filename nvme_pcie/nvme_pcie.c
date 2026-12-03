@@ -30,6 +30,30 @@ static const struct pci_device_id lab_nvme_ids[] =
 };
 MODULE_DEVICE_TABLE(pci, lab_nvme_ids);
 
+struct lab_nvme_queue {
+    struct nvme_command *sqes;/*cpu用来填写地址*/
+    struct nvme_completion *cqes;/*cpu用来读取地址*/
+
+    dma_addr_t sq_dma_addr;/* DMA address of submission queue */
+    dma_addr_t cq_dma_addr;
+    
+    u16 sq_tail;
+    u16 cq_head;
+
+    struct nvme_dev *dev;
+    int qid;
+
+};
+
+/*实现sq与cq的分配*/
+static int lab_nvme_alloc_queue(struct nvme_dev *dev, int qid, int depth)
+{
+    
+
+    return 0;
+
+
+}
 static int lab_nvme_pci_enable(struct nvme_dev *dev)
 {
     
@@ -85,10 +109,10 @@ static int lab_nvme_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     /* 使能失败：只需要释放前面分配的 dev。 */
     ret = lab_nvme_pci_enable(dev);/*以后写，暂定*/
     ret = pci_enable_device_mem(pdev);
-    if (ret)
+    if (ret){
         dev_err(&pdev->dev, "[S1] PCI enable failed: %d\n", ret);
         goto err_free;
-
+    }
     /* 3. 申请 BAR0 并建立映射。 */
     /* 映射失败：还需要撤销已经成功的 PCI 使能。 */
     ret = lab_nvme_dev_map(dev);
