@@ -2,72 +2,180 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/dma-mapping.h>
 #include <linux/nvme.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/sizes.h>
 
-struct nvme_dev;
-struct nvme_queue;
+/*
+ * 当前阶段：读取 BAR0 寄存器，并申请、初始化、释放 Admin SQ/CQ 内存。
+ * 尚未写入 AQA/ASQ/ACQ 或设置 CC.EN，SSD 还不知道这些新队列的地址。
+ */
 
+/* 深度的单位是条目：SQ、CQ 各 16 条，不代表同时提交 16 条命令。 */
+#define LAB_ADMIN_DEPTH 16
 
-struct nvme_queue {
-    struct nvme_dev *dev;
-    int qid;
-};
+/* SQ、CQ 各申请 4 KB；多出的空间不计入队列深度。 */
+#define LAB_QUEUE_MEM_SIZE SZ_4K
 
-struct nvme_dev {
-	struct nvme_queue *queues;
-	struct device *dev;
-    u32 __iomem *dbs;
-    unsigned long bar_mapped_size;
-    void __iomem *bar;
-};
+struct lab_nvme_dev;
+
 /* PCI 核心用这张表判断驱动是否支持某个设备。 */
-static const struct pci_device_id lab_nvme_ids[] =
-{
+static const struct pci_device_id lab_nvme_ids[] = {
     { PCI_DEVICE(0x144d, 0xa802) },
     { 0, }
 };
 MODULE_DEVICE_TABLE(pci, lab_nvme_ids);
 
 struct lab_nvme_queue {
-    struct nvme_command *sqes;/*cpu用来填写地址*/
-    struct nvme_completion *cqes;/*cpu用来读取地址*/
+    struct nvme_command *sq_cmds;  /* SQ 的 CPU 虚拟地址，用来填写命令。 */
+    struct nvme_completion *cqes; /* CQ 的 CPU 虚拟地址，用来读取完成记录。 */
 
-    dma_addr_t sq_dma_addr;/* DMA address of submission queue */
-    dma_addr_t cq_dma_addr;
-    
+    dma_addr_t sq_dma_addr; /* 设备使用的 SQ 地址，后续写入 ASQ。 */
+    dma_addr_t cq_dma_addr; /* 设备使用的 CQ 地址，后续写入 ACQ。 */
+
+    u32 depth;             /* 有效条目数，不是申请的内存字节数。 */
     u16 sq_tail;
     u16 cq_head;
+    u8 cq_phase;
+    u16 qid;               /* Admin Queue 的 QID 固定为 0。 */
 
-    struct nvme_dev *dev;
-    int qid;
-
+    struct lab_nvme_dev *dev; /* 指回所属设备，不额外分配或增加引用。 */
 };
 
-/*实现sq与cq的分配*/
-static int lab_nvme_alloc_queue(struct nvme_dev *dev, int qid, int depth)
+struct lab_nvme_dev {
+    struct lab_nvme_queue *queues; /* 当前只申请一个软件队列结构。 */
+    struct device *dev;           /* 借用 &pdev->dev，不需要 put_device()。 */
+    u32 __iomem *dbs;
+    unsigned long bar_mapped_size;
+    void __iomem *bar;
+};
+
+/*
+ * 与 dma_alloc_coherent() 使用相同的设备、大小、CPU 地址和 DMA 地址。
+ * 当前队列尚未交给 SSD，可直接释放；以后启用控制器后，须先停止其
+ * 对队列的访问，确认安全后才能调用本函数，不能仅凭命令超时就释放。
+ */
+static void lab_nvme_free_queue(struct lab_nvme_dev *dev,
+                               struct lab_nvme_queue *nvmeq)
 {
-    
+    /* 反向释放：CQ 后申请，先释放；用 CPU 指针判断是否申请成功。 */
+    if (nvmeq->cqes) {
+        dma_free_coherent(dev->dev, LAB_QUEUE_MEM_SIZE,
+                          nvmeq->cqes, nvmeq->cq_dma_addr);
+        nvmeq->cqes = NULL;
+        nvmeq->cq_dma_addr = 0;
+    }
 
-    return 0;
-
-
+    if (nvmeq->sq_cmds) {
+        dma_free_coherent(dev->dev, LAB_QUEUE_MEM_SIZE,
+                          nvmeq->sq_cmds, nvmeq->sq_dma_addr);
+        nvmeq->sq_cmds = NULL;
+        nvmeq->sq_dma_addr = 0;
+    }
 }
-static int lab_nvme_pci_enable(struct nvme_dev *dev)
-{
-    
 
-    return 0;
-
-}
-static int lab_nvme_dev_map(struct nvme_dev *dev)
+/*
+ * 对 kzalloc() 得到的软件队列调用一次，只负责申请和初始化 DMA 内存。
+ * 成功后由调用者负责释放；失败时本函数回收内部已申请的 DMA 内存。
+ */
+static int lab_nvme_alloc_queue(struct lab_nvme_dev *dev,
+                               struct lab_nvme_queue *nvmeq)
 {
-	struct pci_dev *pdev = to_pci_dev(dev->dev);
-    unsigned long map_size = NVME_REG_DBS + 4096;
     int ret;
+
+    nvmeq->dev = dev;
+    nvmeq->depth = LAB_ADMIN_DEPTH;
+    nvmeq->qid = 0;
+
+    /* 防止以后改大深度，却忘记同步调整每个缓冲区的申请大小。 */
+    /*这里不理解，需要研究一下*/
+    if (nvmeq->depth * sizeof(*nvmeq->sq_cmds) > LAB_QUEUE_MEM_SIZE ||
+        nvmeq->depth * sizeof(*nvmeq->cqes) > LAB_QUEUE_MEM_SIZE) {
+        dev_err(dev->dev, "Admin queue depth exceeds DMA buffer capacity\n");
+        return -EINVAL;
+    }
+
+    /* 返回 CPU 虚拟地址，并通过输出参数取得设备可用的 DMA 地址。 */
+    nvmeq->sq_cmds = dma_alloc_coherent(dev->dev, LAB_QUEUE_MEM_SIZE,
+                                       &nvmeq->sq_dma_addr, GFP_KERNEL);
+    if (!nvmeq->sq_cmds)
+        return -ENOMEM;
+
+    nvmeq->cqes = dma_alloc_coherent(dev->dev, LAB_QUEUE_MEM_SIZE,
+                                    &nvmeq->cq_dma_addr, GFP_KERNEL);
+    if (!nvmeq->cqes) {
+        ret = -ENOMEM;
+        goto err_free;
+    }
+    /*
+     * 为后续采用 4 KB 控制器页配置检查队列基址的对齐。
+     * 真正设置 CC.MPS 前，还必须检查 CAP 是否支持 4 KB 控制器页。
+     * DMA API 已提供页级对齐，这里保留检查便于学习和定位问题。
+     */
+    if (((u64)nvmeq->sq_dma_addr & (SZ_4K - 1)) ||
+        ((u64)nvmeq->cq_dma_addr & (SZ_4K - 1))) {
+        ret = -EINVAL;
+        goto err_free;
+    }
+
+    memset(nvmeq->sq_cmds, 0, LAB_QUEUE_MEM_SIZE);
+    memset(nvmeq->cqes, 0, LAB_QUEUE_MEM_SIZE);
+    nvmeq->sq_tail = 0;
+    nvmeq->cq_head = 0;
+    /* CQ 初始全为 0，期待 Phase=1，避免把空条目误当成新完成。 */
+    nvmeq->cq_phase = 1;
+
+    dev_info(dev->dev,
+             "[S4] Admin memory ready: qid=%u depth=%u, "
+             "SQ DMA=%pad CQ DMA=%pad\n",
+             nvmeq->qid, nvmeq->depth,
+             &nvmeq->sq_dma_addr, &nvmeq->cq_dma_addr);
+
+    return 0;
+
+err_free:
+    lab_nvme_free_queue(dev, nvmeq);
+    return ret;
+}
+
+/*
+ * 准备 PCI 内存访问和 DMA 地址能力，不设置 NVMe 的 CC.EN。
+ * 当前仅申请 DMA 内存，尚不启动 SSD DMA，因此暂不调用 pci_set_master()。
+ * 若 DMA 能力设置失败，在这里撤销已成功的 PCI 使能。
+ * lab_nvme_pci_enable()全是ai写的，需要理解
+ */
+static int lab_nvme_pci_enable(struct lab_nvme_dev *dev)
+{
+    struct pci_dev *pdev = to_pci_dev(dev->dev);
+    int ret;
+
+    ret = pci_enable_device_mem(pdev);
+    if (ret) {
+        dev_err(dev->dev, "[S1] PCI enable failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = dma_set_mask_and_coherent(dev->dev, DMA_BIT_MASK(64));
+    if (ret) {
+        dev_err(dev->dev, "[S1] DMA mask setup failed: %d\n", ret);
+        pci_disable_device(pdev);
+        return ret;
+    }
+
+    return 0;
+}
+
+/* 申请 BAR0 并建立映射；失败时回收本函数内部取得的 BAR0 使用权。 */
+static int lab_nvme_dev_map(struct lab_nvme_dev *dev)
+{
+    struct pci_dev *pdev = to_pci_dev(dev->dev);
+    unsigned long map_size = NVME_REG_DBS + SZ_4K;
+    int ret;
+
     /* 1. 确认 BAR0 是内存资源，可以通过 MMIO 访问。 */
-    if(!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM))
+    if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM))
         return -ENODEV;
     /* 2. 确认 BAR0 的实际长度足够，避免访问越界。 */
     if (pci_resource_len(pdev, 0) < map_size)
@@ -77,27 +185,32 @@ static int lab_nvme_dev_map(struct nvme_dev *dev)
     ret = pci_request_region(pdev, 0, "lab_nvme");
     if (ret)
         return ret;
-	/* 4. 将 BAR0 前 8 KB 映射到内核虚拟地址空间。 */
+    /* 4. 将 BAR0 前 8 KB 映射到内核虚拟地址空间。 */
     dev->bar = pci_iomap(pdev, 0, map_size);
     if (!dev->bar) {
         /* 映射失败，归还刚才申请的 BAR0。 */
         pci_release_region(pdev, 0);
         return -ENOMEM;
-    };
+    }
 
-	/* 5. 保存 Doorbell 区域的起始虚拟地址。 */
+    /* 5. 记录实际映射长度和 Doorbell 基址，当前还不会写 Doorbell。 */
+    dev->bar_mapped_size = map_size;
     dev->dbs = dev->bar + NVME_REG_DBS;
 
     return 0;
 }
 
 /* 先定义回调，再在下面的 pci_driver 中引用它们。 */
-static int lab_nvme_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+static int lab_nvme_probe(struct pci_dev *pdev,
+                          const struct pci_device_id *id)
 {
     int ret;
-    struct nvme_dev *dev;
+    struct lab_nvme_dev *dev;
     u64 cap;
     u32 vs, csts;
+
+    dev_info(&pdev->dev, "[S0] probe: vendor=%04x device=%04x\n",
+             pdev->vendor, pdev->device);
 
     /* 1. 分配驱动私有状态。 */
     dev = kzalloc(sizeof(*dev), GFP_KERNEL);
@@ -105,58 +218,85 @@ static int lab_nvme_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return -ENOMEM;
     dev->dev = &pdev->dev;
 
-    /* 2. 使能 PCI 内存资源。 */
-    /* 使能失败：只需要释放前面分配的 dev。 */
-    ret = lab_nvme_pci_enable(dev);/*以后写，暂定*/
-    ret = pci_enable_device_mem(pdev);
-    if (ret){
-        dev_err(&pdev->dev, "[S1] PCI enable failed: %d\n", ret);
+    /* 2. PCI/DMA 准备失败时，辅助函数已自行回滚 PCI 使能。 */
+    ret = lab_nvme_pci_enable(dev);
+    if (ret)
         goto err_free;
-    }
+    dev_info(&pdev->dev, "[S1] PCI memory and DMA mask ready\n");
+
     /* 3. 申请 BAR0 并建立映射。 */
     /* 映射失败：还需要撤销已经成功的 PCI 使能。 */
     ret = lab_nvme_dev_map(dev);
-    if (ret)
+    if (ret) {
+        dev_err(&pdev->dev, "[S2] BAR0 map failed: %d\n", ret);
         goto err_disable;
+    }
+    dev_info(&pdev->dev, "[S2] BAR0 mapped: %lu bytes\n",
+             dev->bar_mapped_size);
 
-    /*
-    * 到这里，PCI 使能和 BAR0 映射均已成功。
-    * 后续在这里添加寄存器读取。
-    */
-    /* 4. 验证并读取寄存器。 */
+    /* 4. 读取寄存器；当前不设置 CC.EN，CSTS.RDY=0 本身不代表失败。 */
     csts = readl(dev->bar + NVME_REG_CSTS);
-    if (csts == 0xffffffff) {
-        dev_err(&pdev->dev, "NVMe controller not responding\n");
+    if (csts == 0xffffffffU) {
+        dev_err(&pdev->dev, "[S3] NVMe controller not responding\n");
         ret = -ENODEV;
         goto err_unmap;
     }
     cap = lo_hi_readq(dev->bar + NVME_REG_CAP);
     vs = readl(dev->bar + NVME_REG_VS);
 
-    dev_info(&pdev->dev, "CAP=%#llx VS=%#x CSTS=%#x\n",
+    dev_info(&pdev->dev, "[S3] CAP=%#llx VS=%#x CSTS=%#x\n",
              (unsigned long long)cap, vs, csts);
 
-    dev_info(&pdev->dev, "NVMe probe: vendor=%04x device=%04x\n",
-             pdev->vendor, pdev->device);
-    
+    /* 5. 分配一个软件队列结构；其中的 DMA 指针初始为 NULL。 */
+    dev->queues = kzalloc(sizeof(*dev->queues), GFP_KERNEL);
+    if (!dev->queues) {
+        ret = -ENOMEM;
+        goto err_unmap;
+    }
+    /* 6. 必须保存本次调用的返回值，不能检查前一次 map 留下的 ret。 */
+    ret = lab_nvme_alloc_queue(dev, &dev->queues[0]);
+    if (ret) {
+        dev_err(&pdev->dev, "[S4] Admin memory allocation failed: %d\n", ret);
+        goto err_free_queues;
+    }
+
+    /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
     pci_set_drvdata(pdev, dev);
-    /* 返回 0 表示绑定成功；后续在这里添加 PCI 使能和 BAR0 映射。 */
+    /* 当前成功只表示寄存器可读、队列内存已准备好，还不能提交命令。 */
     return 0;
- err_unmap:
+
+    /* probe() 失败不会由 remove() 代为回收这些手动申请的资源。 */
+err_free_queues:
+    /* 分配函数失败时已回收 DMA，这里只释放软件结构，而且只释放一次。 */
+    kfree(dev->queues);
+err_unmap:
     pci_iounmap(pdev, dev->bar);
     pci_release_region(pdev, 0);
- err_disable:
+err_disable:
     pci_disable_device(pdev);
- err_free:
-	kfree(dev->queues);
-	kfree(dev);
-	return ret;
-
+err_free:
+    kfree(dev);
+    return ret;
 }
 
 static void lab_nvme_remove(struct pci_dev *pdev)
 {
-    dev_info(&pdev->dev, "NVMe driver removed\n");
+    struct lab_nvme_dev *dev = pci_get_drvdata(pdev);
+
+    if (!dev)
+        return;
+
+    pci_set_drvdata(pdev, NULL);
+
+    /* 当前新队列尚未交给 SSD，按申请的逆序完整回收。 */
+    lab_nvme_free_queue(dev, &dev->queues[0]);
+    kfree(dev->queues);
+    pci_iounmap(pdev, dev->bar);
+    pci_release_region(pdev, 0);
+    pci_disable_device(pdev);
+    kfree(dev);
+
+    dev_info(&pdev->dev, "[S5] driver removed, all resources released\n");
 }
 
 static struct pci_driver lab_nvme_driver = {
@@ -170,4 +310,4 @@ static struct pci_driver lab_nvme_driver = {
 module_pci_driver(lab_nvme_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Learning NVMe PCI driver framework");
+MODULE_DESCRIPTION("Learning NVMe PCI registers and Admin queue DMA allocation");
