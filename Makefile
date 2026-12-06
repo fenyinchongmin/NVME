@@ -1,8 +1,8 @@
 # 内核构建系统递归读取本文件时，会设置 KERNELRELEASE。
 ifneq ($(KERNELRELEASE),)
 
-# 将 nvme_pcie.c 编译为可加载模块 nvme_pcie.ko。
-obj-m += nvme_pcie.o
+# 学习驱动源码位于子目录，由该目录的 Makefile 编译 nvme_pcie.ko。
+obj-m += nvme_pcie/
 
 # make clean 时，一并清理为编辑器生成的编译参数数据库。
 clean-files += compile_commands.json
@@ -34,7 +34,10 @@ modules:
 # 从本模块的 .cmd 文件提取真实编译命令，只收集当前模块。
 # -d 必须是内核构建目录，因为命令中的相对头文件路径以该目录为基准。
 compile_commands: modules
-	$(PYTHON) "$(KDIR)/scripts/clang-tools/gen_compile_commands.py" -d "$(KDIR)" -o "$(MODULE_DIR)/compile_commands.json" "$(MODULE_DIR)"
+	$(PYTHON) "$(KDIR)/scripts/clang-tools/gen_compile_commands.py" \
+	-d "$(KDIR)" \
+	-o "$(MODULE_DIR)/nvme_pcie/compile_commands.json" \
+	"$(MODULE_DIR)/nvme_pcie"
 
 # 清理当前模块的构建产物，不清理整棵内核树。
 clean:

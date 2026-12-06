@@ -7,6 +7,7 @@
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/sizes.h>
+#include <linux/iopoll.h>
 
 /*
  * 当前阶段：读取 BAR0 寄存器，并申请、初始化、释放 Admin SQ/CQ 内存。
@@ -200,6 +201,121 @@ static int lab_nvme_dev_map(struct lab_nvme_dev *dev)
     return 0;
 }
 
+
+static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
+{
+    u32 cc, csts;
+    unsigned long timeout_us;
+    int ret;
+
+    cc = readl(dev->bar + NVME_REG_CC);
+    csts = readl(dev->bar + NVME_REG_CSTS);
+
+    if (cap == ~0ULL || cc == ~0U || csts == ~0U)
+        return -ENODEV;
+
+    dev_info(dev->dev,
+             "[CTRL] before disable: CC=%#x CSTS=%#x\n",
+             cc, csts);
+
+    /* 2. 清除使能位和旧的关闭通知，保留其他配置位。 */
+    cc &= ~(NVME_CC_ENABLE | NVME_CC_SHN_MASK);
+    writel(cc, dev->bar + NVME_REG_CC);
+
+    /* 3. 沿用 Linux 5.10 的超时计算方式，单位为微秒。 */
+    timeout_us = (NVME_CAP_TIMEOUT(cap) + 1) * 500000U;
+
+     /* 4. 等待 RDY 清零；设备失联时也立即结束等待。 */
+    ret = readl_poll_timeout(dev->bar + NVME_REG_CSTS, csts,
+                            csts == ~0U ||
+                            !(csts & NVME_CSTS_RDY),
+                            1000, timeout_us);
+    if (csts == ~0U)
+        return -ENODEV;
+
+    if (ret) {
+        dev_err(dev->dev,
+                "[CTRL] disable timed out: CSTS=%#x\n", csts);
+        return ret;
+    }
+
+    /* 5. 再读一次 CC，确认 EN 的实际读回值。 */
+    cc = readl(dev->bar + NVME_REG_CC);
+    if (cc == ~0U)
+        return -ENODEV;
+
+    if (cc & NVME_CC_ENABLE)
+        return -EIO;
+
+    dev_info(dev->dev,
+             "[CTRL] disabled: CC=%#x CSTS=%#x (EN=0 RDY=0)\n",
+             cc, csts);
+    return 0;
+}
+
+static int lab_nvme_setup_admin_regs(struct lab_nvme_dev *dev,
+                                     struct lab_nvme_queue *nvmeq)
+{
+    u32 cc, csts;
+    u32 aqa, aqa_read;
+    u64 asq_read, acq_read;
+
+    /* 1. 必须是已分配内存的 Admin 队列。 */
+    if (nvmeq->qid != 0 || !nvmeq->sq_cmds || !nvmeq->cqes)
+        return -EINVAL;
+
+    /* AQA 的两个深度字段均为 12 位，实际深度范围是 2～4096。 */
+    if (nvmeq->depth < 2 || nvmeq->depth > 4096)
+        return -EINVAL;
+
+    /* 2. 确认控制器已经完成禁用。 */
+    cc = readl(dev->bar + NVME_REG_CC);
+    csts = readl(dev->bar + NVME_REG_CSTS);
+    if(cc == ~0U || csts == ~0U)
+        return -ENODEV;
+    if(cc & NVME_CC_ENABLE || csts & NVME_CSTS_RDY)
+    {
+        dev_info(dev->dev,
+             "[AQ] controller not disabled: CC=%#x CSTS=%#x\n",
+             cc, csts);
+        return -EBUSY;
+    }
+
+    /* 3. 低 12 位为 ASQS，bits 27:16 为 ACQS。 */
+    aqa = ((nvmeq->depth - 1)) |
+          ((nvmeq->depth - 1) << 16);
+
+    /* 4. 写入队列深度及完整的 64 位 DMA 地址。 */
+    writel(aqa, dev->bar + NVME_REG_AQA);
+    lo_hi_writeq(nvmeq->sq_dma_addr, dev->bar + NVME_REG_ASQ);
+    lo_hi_writeq(nvmeq->cq_dma_addr, dev->bar + NVME_REG_ACQ);
+
+    /* 5. 读回硬件寄存器，检查实际保存的内容。 */
+    aqa_read = readl(dev->bar + NVME_REG_AQA);
+    asq_read = lo_hi_readq(dev->bar + NVME_REG_ASQ);
+    acq_read = lo_hi_readq(dev->bar + NVME_REG_ACQ);
+
+    if(aqa_read != aqa || asq_read != (u64)nvmeq->sq_dma_addr || acq_read != (u64)nvmeq->cq_dma_addr)
+    {
+        dev_err(dev->dev,
+                "[AQ] readback mismatch: AQA=%#x ASQ=%#llx ACQ=%#llx\n",
+                aqa_read, (unsigned long long)asq_read, (unsigned long long)acq_read);
+        return -EIO;
+    }
+    
+    dev_info(dev->dev,
+             "[AQ] registers verified: AQA=%#x ASQ=%#llx ACQ=%#llx\n",
+             aqa_read,
+            (unsigned long long)asq_read,
+            (unsigned long long)acq_read);
+
+    return 0;
+
+
+
+
+}                                     
+
 /* 先定义回调，再在下面的 pci_driver 中引用它们。 */
 static int lab_nvme_probe(struct pci_dev *pdev,
                           const struct pci_device_id *id)
@@ -241,11 +357,25 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         ret = -ENODEV;
         goto err_unmap;
     }
+    
+    if (ret) {
+        dev_err(&pdev->dev, "[S3] NVMe controller disable failed: %d\n", ret);
+        goto err_unmap;
+    }
+
     cap = lo_hi_readq(dev->bar + NVME_REG_CAP);
     vs = readl(dev->bar + NVME_REG_VS);
-
+    /* 先打印禁用前的寄存器状态。 */
     dev_info(&pdev->dev, "[S3] CAP=%#llx VS=%#x CSTS=%#x\n",
              (unsigned long long)cap, vs, csts);
+
+    /* 调用之后，立即检查本次调用的返回值。 */
+    ret = lab_nvme_disable_ctrl(dev, cap);
+    if (ret) {
+        dev_err(&pdev->dev,
+            "[CTRL] disable failed: %d\n", ret);
+        goto err_unmap;
+    }
 
     /* 5. 分配一个软件队列结构；其中的 DMA 指针初始为 NULL。 */
     dev->queues = kzalloc(sizeof(*dev->queues), GFP_KERNEL);
@@ -259,13 +389,21 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         dev_err(&pdev->dev, "[S4] Admin memory allocation failed: %d\n", ret);
         goto err_free_queues;
     }
+    /* 新增：将已分配的队列内存配置到控制器寄存器 */
+    ret = lab_nvme_setup_admin_regs(dev, &dev->queues[0]);
+    if (ret) {
+        dev_err(&pdev->dev, "[AQ] register setup failed: %d\n", ret);
+        goto err_free_queue_dma;
+    }
+
 
     /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
     pci_set_drvdata(pdev, dev);
     /* 当前成功只表示寄存器可读、队列内存已准备好，还不能提交命令。 */
     return 0;
 
-    /* probe() 失败不会由 remove() 代为回收这些手动申请的资源。 */
+err_free_queue_dma:
+    lab_nvme_free_queue(dev, &dev->queues[0]);
 err_free_queues:
     /* 分配函数失败时已回收 DMA，这里只释放软件结构，而且只释放一次。 */
     kfree(dev->queues);
