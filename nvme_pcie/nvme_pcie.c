@@ -121,11 +121,23 @@ static int lab_nvme_alloc_queue(struct lab_nvme_dev *dev,
         goto err_free;
     }
 
+
+    /* 清零 SQ 的整块主机 DMA 内存，使命令槽位和保留字段初始为 0。 */
     memset(nvmeq->sq_cmds, 0, LAB_QUEUE_MEM_SIZE);
+    /*
+    * 清零 CQ 的整块主机 DMA 内存。
+    * 所有完成记录的 status 都为 0，其中 Phase Tag 也为 0。
+    * 这样cq中的所有cqe的Tag Phase都为0,Tag Phase在status的bit0中,软件最初期待Phase=1,因此不会把空条目误认为新完成。
+    */
     memset(nvmeq->cqes, 0, LAB_QUEUE_MEM_SIZE);
+    /* 软件从 SQ 的第 0 个位置开始提交命令。 */
     nvmeq->sq_tail = 0;
+    /* 软件从 CQ 的第 0 个位置开始检查完成记录。 */
     nvmeq->cq_head = 0;
-    /* CQ 初始全为 0，期待 Phase=1，避免把空条目误当成新完成。 */
+    /*
+    * 软件最初期待 Phase=1。
+    * 此时 CQ 中的 Phase 全为 0，因此不会把空条目误认为新完成。
+    */
     nvmeq->cq_phase = 1;
 
     dev_info(dev->dev,
@@ -253,6 +265,110 @@ static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
     return 0;
 }
 
+
+/*
+ * 调用前提：
+ * 1. PCI 已使能，BAR0 已映射。
+ * 2. 控制器已经禁用：EN=0、RDY=0。
+ * 3. SQ/CQ 已初始化，AQA/ASQ/ACQ 已配置成功。
+ *
+ * 注意：返回失败时，可能已经写过 CC.EN=1。
+ * 调用者必须先确认控制器停止，再释放队列 DMA 内存。
+ */
+static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev, u64 cap)
+{
+    struct pci_dev *pdev = to_pci_dev(dev->dev);
+    u32 cc, csts;
+    unsigned long timeout_us;
+    int ret;
+    
+    cc = readl(dev->bar + NVME_REG_CC);
+    csts = readl(dev->bar + NVME_REG_CSTS);
+
+    if (cap == ~0ULL || cc == ~0U || csts == ~0U)
+        return -ENODEV;
+    /* 必须在控制器已经停止的状态下配置并重新启用。 */
+    if ((cc & NVME_CC_ENABLE) || (csts & NVME_CSTS_RDY))
+        return -EBUSY;
+    /* 1. 确认控制器支持 NVM 命令集。 */
+    if (!(NVME_CAP_CSS(cap) & NVME_CAP_CSS_NVM))
+        return -EOPNOTSUPP;
+    /* MPSMIN=0 表示控制器允许使用最小的 4 KB 页。 */
+    if (NVME_CAP_MPSMIN(cap) != 0)
+        return -EOPNOTSUPP;
+
+    dev_info(dev->dev,
+             "[CTRL] before enable: CC=%#x CSTS=%#x\n",
+             cc, csts);
+            
+      /*
+     * 本阶段采用轮询，未启用 MSI-X。
+     * 屏蔽控制器的 INTx/MSI 中断，暂不注册中断处理函数。这里不理解
+     */
+    writel(~0U, dev->bar + NVME_REG_INTMS);
+
+    /* 允许 PCI 设备主动访问主机内存，但这一步本身不提交命令。 */
+    pci_set_master(pdev);
+
+    /*
+     * 使用标准 NVM 配置：
+     * MPS=0：4 KB 控制器页。
+     * IOSQES=6：后续 I/O SQ 条目为 2^6=64 字节。
+     * IOCQES=4：后续 I/O CQ 条目为 2^4=16 字节。
+     */
+    cc = NVME_CC_CSS_NVM |
+     (0U << NVME_CC_MPS_SHIFT) |
+     NVME_CC_AMS_RR |
+     NVME_CC_SHN_NONE |
+     NVME_CC_IOSQES |
+     NVME_CC_IOCQES |
+     NVME_CC_ENABLE;
+
+
+    dma_wmb(); /* 保证之前对队列内存的初始化先于控制器启动。 */
+
+
+    writel(cc, dev->bar + NVME_REG_CC);
+    
+    /* 3. 沿用 Linux 5.10 的超时计算方式，单位为微秒。 */
+    timeout_us = (NVME_CAP_TIMEOUT(cap) + 1) * 500000U;
+
+     /* 4. 等待 RDY 置位；设备失联时也立即结束等待。 */
+    ret = readl_poll_timeout(dev->bar + NVME_REG_CSTS, csts,
+                            csts == ~0U ||
+                            (csts & NVME_CSTS_CFS) ||
+                            (csts & NVME_CSTS_RDY),
+                            1000, timeout_us);
+    if (csts == ~0U)
+        return -ENODEV;
+
+    if (csts & NVME_CSTS_CFS) {
+        dev_err(dev->dev,
+                "[CTRL] fatal error: CSTS=%#x\n", csts);
+        return -EIO;
+    }   
+
+    if (ret) {
+        dev_err(dev->dev,
+                "[CTRL] enable timed out: CSTS=%#x\n", csts);
+        return ret;
+    }
+
+    /* 5. 再读一次 CC，确认 EN 的实际读回值。 */
+    cc = readl(dev->bar + NVME_REG_CC);
+    if (cc == ~0U)
+        return -ENODEV;
+
+    if (!(cc & NVME_CC_ENABLE))
+        return -EIO;
+
+    dev_info(dev->dev,
+             "[CTRL] enabled: CC=%#x CSTS=%#x (EN=1 RDY=1)\n",
+             cc, csts);
+    return 0;
+}
+
+
 static int lab_nvme_setup_admin_regs(struct lab_nvme_dev *dev,
                                      struct lab_nvme_queue *nvmeq)
 {
@@ -281,7 +397,7 @@ static int lab_nvme_setup_admin_regs(struct lab_nvme_dev *dev,
         return -EBUSY;
     }
 
-    /* 3. 低 12 位为 ASQS，bits 27:16 为 ACQS。 */
+    /* 3. 低 12 位为 ASQS，bits 27:16 为 ACQS。AQA是配置sq与cq大小的寄存器 */
     aqa = ((nvmeq->depth - 1)) |
           ((nvmeq->depth - 1) << 16);
 
@@ -396,6 +512,7 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         goto err_free_queue_dma;
     }
 
+    lab_nvme_enable_ctrl(dev, cap);
 
     /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
     pci_set_drvdata(pdev, dev);

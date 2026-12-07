@@ -1,0 +1,103 @@
+/*
+ * 调用前提：
+ * 1. PCI 已使能，BAR0 已映射。
+ * 2. 控制器已经禁用：EN=0、RDY=0。
+ * 3. SQ/CQ 已初始化，AQA/ASQ/ACQ 已配置成功。
+ *
+ * 注意：返回失败时，可能已经写过 CC.EN=1。
+ * 调用者必须先确认控制器停止，再释放队列 DMA 内存。
+ */
+static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev, u64 cap)
+{
+    struct pci_dev *pdev = to_pci_dev(dev->dev);
+    u32 cc, csts;
+    unsigned long timeout_us;
+    int ret;
+
+    cc = readl(dev->bar + NVME_REG_CC);
+    csts = readl(dev->bar + NVME_REG_CSTS);
+
+    if (cap == ~0ULL || cc == ~0U || csts == ~0U)
+        return -ENODEV;
+
+    /* 必须在控制器已经停止的状态下配置并重新启用。 */
+    if ((cc & NVME_CC_ENABLE) || (csts & NVME_CSTS_RDY))
+        return -EBUSY;
+
+    /* 首版只支持 NVM 命令集和 4 KB 控制器页。 */
+    if (!(NVME_CAP_CSS(cap) & NVME_CAP_CSS_NVM))
+        return -EOPNOTSUPP;
+
+    /* MPSMIN=0 表示控制器允许使用最小的 4 KB 页。 */
+    if (NVME_CAP_MPSMIN(cap) != 0)
+        return -EOPNOTSUPP;
+
+    /*
+     * 本阶段采用轮询，未启用 MSI-X。
+     * 屏蔽控制器的 INTx/MSI 中断，暂不注册中断处理函数。
+     */
+    writel(~0U, dev->bar + NVME_REG_INTMS);
+
+    /* 允许 PCI 设备主动访问主机内存，但这一步本身不提交命令。 */
+    pci_set_master(pdev);
+
+    /*
+     * 使用标准 NVM 配置：
+     * MPS=0：4 KB 控制器页。
+     * IOSQES=6：后续 I/O SQ 条目为 2^6=64 字节。
+     * IOCQES=4：后续 I/O CQ 条目为 2^4=16 字节。
+     */
+    cc = NVME_CC_CSS_NVM |
+         (0U << NVME_CC_MPS_SHIFT) |
+         NVME_CC_AMS_RR |
+         NVME_CC_SHN_NONE |
+         NVME_CC_IOSQES |
+         NVME_CC_IOCQES |
+         NVME_CC_ENABLE;
+
+    dev_info(dev->dev, "[CTRL] enable request: CC=%#x\n", cc);
+
+    /* 保证之前对队列内存的初始化先于控制器启动。 */
+    dma_wmb();
+    writel(cc, dev->bar + NVME_REG_CC);
+
+    /* CAP.TO 以 500 ms 为单位，沿用原版的超时计算方式。 */
+    timeout_us = (NVME_CAP_TIMEOUT(cap) + 1) * 500000U;
+
+    /*
+     * 等待就绪；设备失联或发生致命错误时也结束等待，
+     * 然后在下面分别判断结果。
+     */
+    ret = readl_poll_timeout(dev->bar + NVME_REG_CSTS, csts,
+                            csts == ~0U ||
+                            (csts & NVME_CSTS_CFS) ||
+                            (csts & NVME_CSTS_RDY),
+                            1000, timeout_us);
+
+    if (csts == ~0U)
+        return -ENODEV;
+
+    if (csts & NVME_CSTS_CFS) {
+        dev_err(dev->dev,
+                "[CTRL] fatal error: CSTS=%#x\n", csts);
+        return -EIO;
+    }
+
+    if (ret) {
+        dev_err(dev->dev,
+                "[CTRL] enable timed out: CSTS=%#x\n", csts);
+        return ret;
+    }
+
+    cc = readl(dev->bar + NVME_REG_CC);
+    if (cc == ~0U)
+        return -ENODEV;
+    if (!(cc & NVME_CC_ENABLE))
+        return -EIO;
+
+    dev_info(dev->dev,
+             "[CTRL] enabled: CC=%#x CSTS=%#x (EN=1 RDY=1)\n",
+             cc, csts);
+
+    return 0;
+}
