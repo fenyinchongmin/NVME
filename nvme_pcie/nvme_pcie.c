@@ -51,6 +51,7 @@ struct lab_nvme_dev {
     u32 __iomem *dbs;
     unsigned long bar_mapped_size;
     void __iomem *bar;
+    u64 cap; /* 读取 NVME_REG_CAP，供启用/禁用控制器时使用。 */
 };
 
 /*
@@ -275,7 +276,7 @@ static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
  * 注意：返回失败时，可能已经写过 CC.EN=1。
  * 调用者必须先确认控制器停止，再释放队列 DMA 内存。
  */
-static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev, u64 cap)
+static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev->dev);
     u32 cc, csts;
@@ -285,22 +286,22 @@ static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev, u64 cap)
     cc = readl(dev->bar + NVME_REG_CC);
     csts = readl(dev->bar + NVME_REG_CSTS);
 
-    if (cap == ~0ULL || cc == ~0U || csts == ~0U)
+    if (dev->cap == ~0ULL || cc == ~0U || csts == ~0U)
         return -ENODEV;
     /* 必须在控制器已经停止的状态下配置并重新启用。 */
     if ((cc & NVME_CC_ENABLE) || (csts & NVME_CSTS_RDY))
         return -EBUSY;
     /* 1. 确认控制器支持 NVM 命令集。 */
-    if (!(NVME_CAP_CSS(cap) & NVME_CAP_CSS_NVM))
+    if (!(NVME_CAP_CSS(dev->cap) & NVME_CAP_CSS_NVM))
         return -EOPNOTSUPP;
     /* MPSMIN=0 表示控制器允许使用最小的 4 KB 页。 */
-    if (NVME_CAP_MPSMIN(cap) != 0)
+    if (NVME_CAP_MPSMIN(dev->cap) != 0)
         return -EOPNOTSUPP;
 
     dev_info(dev->dev,
              "[CTRL] before enable: CC=%#x CSTS=%#x\n",
              cc, csts);
-            
+    
       /*
      * 本阶段采用轮询，未启用 MSI-X。
      * 屏蔽控制器的 INTx/MSI 中断，暂不注册中断处理函数。这里不理解
@@ -331,7 +332,7 @@ static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev, u64 cap)
     writel(cc, dev->bar + NVME_REG_CC);
     
     /* 3. 沿用 Linux 5.10 的超时计算方式，单位为微秒。 */
-    timeout_us = (NVME_CAP_TIMEOUT(cap) + 1) * 500000U;
+    timeout_us = (NVME_CAP_TIMEOUT(dev->cap) + 1) * 500000U;
 
      /* 4. 等待 RDY 置位；设备失联时也立即结束等待。 */
     ret = readl_poll_timeout(dev->bar + NVME_REG_CSTS, csts,
@@ -438,7 +439,6 @@ static int lab_nvme_probe(struct pci_dev *pdev,
 {
     int ret;
     struct lab_nvme_dev *dev;
-    u64 cap;
     u32 vs, csts;
 
     dev_info(&pdev->dev, "[S0] probe: vendor=%04x device=%04x\n",
@@ -479,21 +479,21 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         goto err_unmap;
     }
 
-    cap = lo_hi_readq(dev->bar + NVME_REG_CAP);
+    dev->cap = lo_hi_readq(dev->bar + NVME_REG_CAP);
     vs = readl(dev->bar + NVME_REG_VS);
     /* 先打印禁用前的寄存器状态。 */
     dev_info(&pdev->dev, "[S3] CAP=%#llx VS=%#x CSTS=%#x\n",
-             (unsigned long long)cap, vs, csts);
+             (unsigned long long)dev->cap, vs, csts);
 
     /* 调用之后，立即检查本次调用的返回值。 */
-    ret = lab_nvme_disable_ctrl(dev, cap);
+    ret = lab_nvme_disable_ctrl(dev, dev->cap);
     if (ret) {
         dev_err(&pdev->dev,
             "[CTRL] disable failed: %d\n", ret);
         goto err_unmap;
     }
 
-    /* 5. 分配一个软件队列结构；其中的 DMA 指针初始为 NULL。 */
+    /* 5. 分配一个软件队列结构；其中的 DMA 指针初始为 NULL。 */ 
     dev->queues = kzalloc(sizeof(*dev->queues), GFP_KERNEL);
     if (!dev->queues) {
         ret = -ENOMEM;
@@ -512,7 +512,11 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         goto err_free_queue_dma;
     }
 
-    lab_nvme_enable_ctrl(dev, cap);
+    ret = lab_nvme_enable_ctrl(dev);
+    if (ret) {
+        dev_err(&pdev->dev, "[CTRL] enable failed: %d\n", ret);
+        goto err_unmap;
+    }
 
     /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
     pci_set_drvdata(pdev, dev);
