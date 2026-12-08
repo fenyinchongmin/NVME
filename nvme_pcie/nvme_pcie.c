@@ -215,7 +215,7 @@ static int lab_nvme_dev_map(struct lab_nvme_dev *dev)
 }
 
 
-static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
+static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev)
 {
     u32 cc, csts;
     unsigned long timeout_us;
@@ -224,7 +224,7 @@ static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
     cc = readl(dev->bar + NVME_REG_CC);
     csts = readl(dev->bar + NVME_REG_CSTS);
 
-    if (cap == ~0ULL || cc == ~0U || csts == ~0U)
+    if (dev->cap == ~0ULL || cc == ~0U || csts == ~0U)
         return -ENODEV;
 
     dev_info(dev->dev,
@@ -236,7 +236,7 @@ static int lab_nvme_disable_ctrl(struct lab_nvme_dev *dev, u64 cap)
     writel(cc, dev->bar + NVME_REG_CC);
 
     /* 3. 沿用 Linux 5.10 的超时计算方式，单位为微秒。 */
-    timeout_us = (NVME_CAP_TIMEOUT(cap) + 1) * 500000U;
+    timeout_us = (NVME_CAP_TIMEOUT(dev->cap) + 1) * 500000U;
 
      /* 4. 等待 RDY 清零；设备失联时也立即结束等待。 */
     ret = readl_poll_timeout(dev->bar + NVME_REG_CSTS, csts,
@@ -342,7 +342,7 @@ static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev)
                             1000, timeout_us);
     if (csts == ~0U)
         return -ENODEV;
-
+    
     if (csts & NVME_CSTS_CFS) {
         dev_err(dev->dev,
                 "[CTRL] fatal error: CSTS=%#x\n", csts);
@@ -366,6 +366,7 @@ static int lab_nvme_enable_ctrl(struct lab_nvme_dev *dev)
     dev_info(dev->dev,
              "[CTRL] enabled: CC=%#x CSTS=%#x (EN=1 RDY=1)\n",
              cc, csts);
+
     return 0;
 }
 
@@ -427,10 +428,6 @@ static int lab_nvme_setup_admin_regs(struct lab_nvme_dev *dev,
             (unsigned long long)acq_read);
 
     return 0;
-
-
-
-
 }                                     
 
 /* 先定义回调，再在下面的 pci_driver 中引用它们。 */
@@ -438,6 +435,7 @@ static int lab_nvme_probe(struct pci_dev *pdev,
                           const struct pci_device_id *id)
 {
     int ret;
+    int stop_ret;
     struct lab_nvme_dev *dev;
     u32 vs, csts;
 
@@ -486,7 +484,7 @@ static int lab_nvme_probe(struct pci_dev *pdev,
              (unsigned long long)dev->cap, vs, csts);
 
     /* 调用之后，立即检查本次调用的返回值。 */
-    ret = lab_nvme_disable_ctrl(dev, dev->cap);
+    ret = lab_nvme_disable_ctrl(dev);
     if (ret) {
         dev_err(&pdev->dev,
             "[CTRL] disable failed: %d\n", ret);
@@ -515,14 +513,37 @@ static int lab_nvme_probe(struct pci_dev *pdev,
     ret = lab_nvme_enable_ctrl(dev);
     if (ret) {
         dev_err(&pdev->dev, "[CTRL] enable failed: %d\n", ret);
-        goto err_unmap;
+        goto err_stop_ctrl;
     }
 
     /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
     pci_set_drvdata(pdev, dev);
     /* 当前成功只表示寄存器可读、队列内存已准备好，还不能提交命令。 */
     return 0;
-
+err_stop_ctrl:
+     /*
+     * 启用函数返回失败时，可能已经写过 CC.EN=1。
+     * 必须确认控制器停止，再释放它可能访问的 DMA 内存。
+     */
+    stop_ret = lab_nvme_disable_ctrl(dev);
+    /*
+     * 关闭 Bus Master，禁止设备继续主动发起 DMA。
+     * 这一步本身不能证明之前的 DMA 已全部结束。
+     */
+    pci_clear_master(pdev);
+    if (stop_ret){
+        /*
+         * 学习阶段的保守处理：
+         * 无法确认停止，保留 SQ/CQ DMA 内存到重启，
+         * 避免它们被重新分配后仍遭到设备访问。
+         */
+        dev_err(&pdev->dev,
+                "[CTRL] stop failed: %d; "
+                "retaining SQ/CQ DMA until reboot\n", 
+                stop_ret);
+            /* 跳过 DMA 释放，继续清理软件结构等其他资源。 */
+        goto err_free_queues;
+    }
 err_free_queue_dma:
     lab_nvme_free_queue(dev, &dev->queues[0]);
 err_free_queues:
@@ -541,14 +562,32 @@ err_free:
 static void lab_nvme_remove(struct pci_dev *pdev)
 {
     struct lab_nvme_dev *dev = pci_get_drvdata(pdev);
+    int stop_ret;
 
     if (!dev)
         return;
 
     pci_set_drvdata(pdev, NULL);
+    /* BAR 映射仍然有效时，先操作寄存器停止控制器。 */
+    stop_ret = lab_nvme_disable_ctrl(dev);
 
+    /* 禁止设备继续主动发起 DMA。 */
+    pci_clear_master(pdev);
+    if (!stop_ret) {
+        /* 已确认停止，可以归还队列 DMA 内存。 */
+        lab_nvme_free_queue(dev, &dev->queues[0]);
+    } else {
+        /*
+         * 无法确认停止，保留 DMA 内存；
+         * 此异常情况下不能声称所有资源都已释放。
+         */
+        dev_err(&pdev->dev,
+                "[CTRL] stop failed during remove: %d; "
+                "retaining SQ/CQ DMA until reboot\n",
+                stop_ret);
+    }
     /* 当前新队列尚未交给 SSD，按申请的逆序完整回收。 */
-    lab_nvme_free_queue(dev, &dev->queues[0]);
+    /* lab_nvme_free_queue(dev, &dev->queues[0]); */
     kfree(dev->queues);
     pci_iounmap(pdev, dev->bar);
     pci_release_region(pdev, 0);
