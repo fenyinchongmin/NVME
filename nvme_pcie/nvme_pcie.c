@@ -52,6 +52,8 @@ struct lab_nvme_dev {
     unsigned long bar_mapped_size;
     void __iomem *bar;
     u64 cap; /* 读取 NVME_REG_CAP，供启用/禁用控制器时使用。 */
+    struct nvme_id_ctrl *id_ctrl;
+    dma_addr_t id_dma;
 };
 
 /*
@@ -429,7 +431,186 @@ static int lab_nvme_setup_admin_regs(struct lab_nvme_dev *dev,
 
     return 0;
 }                                     
+static int lab_nvme_wait_admin_cqe(struct lab_nvme_dev *dev,
+                                   u16 expected_cid)
+{
+    struct lab_nvme_queue *q = &dev->queues[0];
+    struct nvme_completion *cqe = &q->cqes[q->cq_head];
 
+    /* stride 的单位是 u32，不是字节。 */
+    u32 stride = 1U << NVME_CAP_STRIDE(dev->cap);
+    u32 __iomem *cq_db =
+        dev->dbs + (2 * q->qid + 1) * stride;
+
+    __le16 raw_status;
+    u16 status, cid, sqid;
+    u16 sc, sct;
+    int ret;
+
+    /*
+     * CQ 位于主机 DMA 内存，所以使用 READ_ONCE，
+     * 不使用读取 MMIO 寄存器的 readl()。
+     *
+     * status 的 bit 0 是 Phase Tag。
+     * 与软件期待的 cq_phase 相等，才表示这是新的完成记录。
+     *
+     * 约每 1 ms 检查一次，本例最多等待 5 秒。
+     */
+    ret = read_poll_timeout(READ_ONCE, raw_status,
+                           (le16_to_cpu(raw_status) & 1) ==
+                               q->cq_phase,
+                           1000, 5000000U, false,
+                           cqe->status);
+    if (ret) {
+        dev_err(dev->dev,
+                "[ID] completion timeout: head=%u phase=%u status=%#x\n",
+                q->cq_head, q->cq_phase,
+                le16_to_cpu(raw_status));
+        return ret;
+    }
+
+    /*
+     * 已观察到有效 Phase。
+     * 保证后面对 CQE 其他字段、Identify 数据的读取，
+     * 排在这次有效性判断之后。
+     */
+    dma_rmb();
+
+    cid = READ_ONCE(cqe->command_id);
+    sqid = le16_to_cpu(READ_ONCE(cqe->sq_id));
+    status = le16_to_cpu(raw_status);
+
+    /* 确认完成记录对应我们提交的命令。 */
+    if (cid != expected_cid || sqid != q->qid) {
+        dev_err(dev->dev,
+                "[ID] unexpected completion: cid=%u sqid=%u\n",
+                cid, sqid);
+        return -EIO;
+    }
+
+    /* status 的 bits 8:1 为 SC，bits 11:9 为 SCT。 */
+    sc = (status >> 1) & 0xff;
+    sct = (status >> 9) & 0x7;
+
+    /*
+     * 当前 CQE 已读取完，推进软件头指针。
+     * 绕回第 0 项时，切换下一轮期待的 Phase。
+     */
+    q->cq_head++;
+    if (q->cq_head == q->depth) {
+        q->cq_head = 0;
+        q->cq_phase ^= 1;
+    }
+
+    /* 通知 SSD：这个完成槽位已经消费，可以重新使用。 */
+    writel(q->cq_head, cq_db);
+
+    /*
+     * 即使命令执行失败，这条完成记录也已经消费，
+     * 所以上面的 CQ head 更新仍然需要执行。
+     */
+    if (sc || sct) {
+        dev_err(dev->dev,
+                "[ID] command failed: SCT=%u SC=%u status=%#x\n",
+                sct, sc, status);
+        return -EIO;
+    }
+
+    dev_info(dev->dev,
+             "[ID] Identify Controller completed: cid=%u status=%#x\n",
+             cid, status);
+    return 0;
+}
+static int lab_nvme_prepare_identify(struct lab_nvme_dev *dev)
+{
+    /* 清零整条命令，包括暂时不用的字段和保留字段。 */
+    struct nvme_command cmd = { 0 };
+    struct lab_nvme_queue *q = &dev->queues[0];
+    u32 stride = 1U << NVME_CAP_STRIDE(dev->cap);
+    u32 __iomem *sq_db = dev->dbs + (2 * q->qid) * stride;
+
+    /* CPU 通过 id 访问缓冲区；SSD 通过 id_dma 访问同一块内存。 */
+    struct nvme_id_ctrl *id;
+    dma_addr_t id_dma;
+    /* 当前只执行一次 Identify，避免覆盖尚未释放的缓冲区。 */
+    if (dev->id_ctrl)
+        return -EBUSY;
+
+    /* 当前只有 QID=0，确保 Admin CQ Doorbell 完整落在映射内。 */
+    if (NVME_REG_DBS + (stride + 1UL) * sizeof(u32) >
+    dev->bar_mapped_size) {
+    dev_err(dev->dev, "[ID] CQ doorbell exceeds BAR mapping\n");
+    return -ENOSPC;
+    }
+
+    /* 单独申请 4 KB，用于接收 Identify Controller 返回的数据。 */
+    id = dma_alloc_coherent(dev->dev, NVME_IDENTIFY_DATA_SIZE,
+                            &id_dma, GFP_KERNEL);
+    if (!id)
+        return -ENOMEM;
+    dev->id_ctrl = id;  
+    dev->id_dma = id_dma;
+
+
+    /* 清零只是建立初始状态，此时里面还没有 SSD 返回的信息。 */
+    memset(id, 0, NVME_IDENTIFY_DATA_SIZE);
+
+    /* Opcode = 0x06：执行 Identify 命令。 */
+    cmd.identify.opcode = nvme_admin_identify;
+
+    /*
+     * 命令标识符 CID。
+     * 初期一次只提交一条命令，先使用 0；
+     * 后面通过 CQE 中的 command_id 匹配这条命令。
+     */
+    cmd.identify.command_id = 0;
+
+    /* CNS = 1：查询 Controller 信息。 */
+    cmd.identify.cns = NVME_ID_CNS_CTRL;
+
+    /* 查询 Controller，不指定某个 Namespace。 */
+    cmd.identify.nsid = cpu_to_le32(0);
+
+    /*
+     * PRP1 保存数据缓冲区的 DMA 地址，不能填写 CPU 指针 id。
+     * NVMe 多字节数值字段使用小端格式。
+     */
+    cmd.identify.dptr.prp1 = cpu_to_le64((u64)id_dma);
+
+    /*
+     * 当前控制器页为 4 KB，缓冲区为 4 KB 且满足页对齐，
+     * 数据在一页内，PRP1 已足够，PRP2 保持为 0。
+     * flags 也保持为 0，选择默认的 PRP 数据指针格式。
+     */
+
+    dev_info(dev->dev,
+             "[ID] prepared: opcode=%#x cns=%u cid=%u data_dma=%pad\n",
+             cmd.identify.opcode, cmd.identify.cns,
+             cmd.identify.command_id, &id_dma);
+        
+    /*
+     * 后续在这里增加：
+     * 1. 将 cmd 复制到 SQ 并敲 Doorbell。
+     * 2. 等待并检查 CQE。
+     * 3. 成功后读取 id 中的数据。
+     */
+    memcpy(&q->sq_cmds[q->sq_tail], &cmd, sizeof(cmd));
+    q->sq_tail++;
+    if(q->sq_tail >= q->depth)
+        q->sq_tail = 0;
+    /* 3. 敲 SQ Tail Doorbell，通知 SSD */
+    writel(q->sq_tail, sq_db);
+    
+    
+    /*
+     * 本阶段没有将命令交给设备，缓冲区可以直接释放。
+     * 后续一旦提交，就必须保留到命令完成或设备可靠停止。
+     */
+    /*dma_free_coherent(dev->dev, NVME_IDENTIFY_DATA_SIZE,
+                      id, id_dma);*/
+
+    return lab_nvme_wait_admin_cqe(dev, cmd.identify.command_id);
+}
 /* 先定义回调，再在下面的 pci_driver 中引用它们。 */
 static int lab_nvme_probe(struct pci_dev *pdev,
                           const struct pci_device_id *id)
@@ -513,6 +694,12 @@ static int lab_nvme_probe(struct pci_dev *pdev,
     ret = lab_nvme_enable_ctrl(dev);
     if (ret) {
         dev_err(&pdev->dev, "[CTRL] enable failed: %d\n", ret);
+        goto err_stop_ctrl;
+    }
+    
+    ret = lab_nvme_prepare_identify(dev);
+    if (ret) {
+        dev_err(&pdev->dev, "[ID] prepare failed: %d\n", ret);
         goto err_stop_ctrl;
     }
 
