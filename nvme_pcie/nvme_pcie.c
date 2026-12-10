@@ -611,6 +611,46 @@ static int lab_nvme_prepare_identify(struct lab_nvme_dev *dev)
 
     return lab_nvme_wait_admin_cqe(dev, cmd.identify.command_id);
 }
+
+/*
+ * 调用前确认设备已经停止访问该缓冲区。
+ * 尚未分配时，允许直接调用。
+ */
+static void lab_nvme_free_identify(struct lab_nvme_dev *dev)
+{
+    if (!dev->id_ctrl)
+        return;
+
+    dma_free_coherent(dev->dev, NVME_IDENTIFY_DATA_SIZE,
+                      dev->id_ctrl, dev->id_dma);
+
+    dev->id_ctrl = NULL;
+    dev->id_dma = 0;
+}
+
+static void lab_nvme_print_ctrl_info(struct lab_nvme_dev *dev)
+{
+    const struct nvme_id_ctrl *id = dev->id_ctrl;
+
+    /* 多字节数值字段按 NVMe 的小端格式保存。 */
+    dev_info(dev->dev, "[ID] VID=%#06x SSVID=%#06x\n",
+             le16_to_cpu(id->vid),
+             le16_to_cpu(id->ssvid));
+
+    /*
+     * 这些字段是固定长度的 ASCII 字符数组。
+     * 使用精度限制打印长度，不依赖末尾有 '\0'。
+     */
+    dev_info(dev->dev, "[ID] Model: %.*s\n",
+             40, id->mn);
+
+    dev_info(dev->dev, "[ID] Serial: %.*s\n",
+             20, id->sn);
+
+    dev_info(dev->dev, "[ID] Firmware: %.*s\n",
+             8, id->fr);
+}
+
 /* 先定义回调，再在下面的 pci_driver 中引用它们。 */
 static int lab_nvme_probe(struct pci_dev *pdev,
                           const struct pci_device_id *id)
@@ -703,7 +743,10 @@ static int lab_nvme_probe(struct pci_dev *pdev,
         goto err_stop_ctrl;
     }
 
+    lab_nvme_print_ctrl_info(dev);
     /* 保存到 pdev->dev.driver_data，供 remove() 取回，不改变 device 指针。 */
+    lab_nvme_free_identify(dev);
+
     pci_set_drvdata(pdev, dev);
     /* 当前成功只表示寄存器可读、队列内存已准备好，还不能提交命令。 */
     return 0;
@@ -733,6 +776,7 @@ err_stop_ctrl:
     }
 err_free_queue_dma:
     lab_nvme_free_queue(dev, &dev->queues[0]);
+    lab_nvme_free_identify(dev);
 err_free_queues:
     /* 分配函数失败时已回收 DMA，这里只释放软件结构，而且只释放一次。 */
     kfree(dev->queues);
@@ -762,6 +806,7 @@ static void lab_nvme_remove(struct pci_dev *pdev)
     pci_clear_master(pdev);
     if (!stop_ret) {
         /* 已确认停止，可以归还队列 DMA 内存。 */
+        lab_nvme_free_identify(dev);
         lab_nvme_free_queue(dev, &dev->queues[0]);
     } else {
         /*
